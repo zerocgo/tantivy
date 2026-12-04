@@ -12,7 +12,7 @@ repository = "https://github.com/zerocgo/tantivy"
 license = "MIT"
 
 [workspace.dependencies]
-scarf = { git = "https://github.com/ekesti/scarf", rev = "7af0f5a" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
 tantivy = "0.27"
 
 [workspace.lints.clippy]

@@ -1,27 +1,30 @@
 package tantivy
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	scarf "github.com/ekesti/scarf/runtime"
 )
 
-func testLibPath(t testing.TB) string {
+func initTestLib(t testing.TB) {
 	t.Helper()
 	if p := os.Getenv("SCARF_TEST_LIB"); p != "" {
-		return p
+		SetDefaultOptions(scarf.WithPath(p))
+		if err := Init(); err != nil {
+			t.Fatalf("Init(%q): %v", p, err)
+		}
+		return
 	}
-	return filepath.Join("target", "release", scarf.PlatformLibFilename(DefaultLibName))
-}
-
-func initDefaultForTest(t testing.TB) {
-	t.Helper()
-	SetDefaultOptions(scarf.WithPath(testLibPath(t)))
 	if err := Init(); err != nil {
-		t.Fatalf("Init: %v", err)
+		if os.Getenv("SCARF_REQUIRE_EMBEDDED") != "" {
+			t.Fatalf("Init (embedded required): %v", err)
+		}
+		t.Skipf("no embedded library and SCARF_TEST_LIB is unset: %v", err)
 	}
 }
 
@@ -43,7 +46,7 @@ func testSchema(t testing.TB) *Schema {
 }
 
 func TestInRAMSearchRankingPhraseAndDelete(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	schema := testSchema(t)
 	idx, err := IndexOpenInRam(schema)
@@ -181,11 +184,210 @@ func TestInRAMSearchRankingPhraseAndDelete(t *testing.T) {
 	}
 }
 
+func TestCJKSearchPaginationSortSnippetsFuzzyFacetsAndFields(t *testing.T) {
+	initTestLib(t)
+
+	schema, err := SchemaBuild([]FieldSpec{
+		U64Field("id"),
+		CjkTextField("cjk_title"),
+		TextField("body"),
+		DateField("published_at"),
+		BytesField("raw_meta"),
+		FacetField("lang"),
+	})
+	if err != nil {
+		t.Fatalf("SchemaBuild: %v", err)
+	}
+	defer schema.Close()
+
+	idx, err := IndexOpenInRam(schema)
+	if err != nil {
+		t.Fatalf("IndexOpenInRam: %v", err)
+	}
+	defer idx.Close()
+
+	writer, err := idx.Writer(15_000_000)
+	if err != nil {
+		t.Fatalf("Writer: %v", err)
+	}
+	defer writer.Close()
+
+	docs := [][]FieldEntry{
+		{
+			U64Entry("id", 1),
+			TextEntry("cjk_title", "零拷贝 Rust 全文检索引擎"),
+			TextEntry("body", "Tantivy delivers fast embedded full-text search for Rust services."),
+			DateEntry("published_at", 1_700_000_100),
+			BytesEntry("raw_meta", []byte{0xde, 0xad, 0xbe, 0xef}),
+			FacetEntry("lang", "/lang/rust"),
+		},
+		{
+			U64Entry("id", 2),
+			TextEntry("cjk_title", "Go 语言零拷贝绑定实战"),
+			TextEntry("body", "Zero-cgo Go bindings embed Tantivy with zero C compiler setup."),
+			DateEntry("published_at", 1_700_000_300),
+			BytesEntry("raw_meta", []byte{0x01, 0x02, 0x03}),
+			FacetEntry("lang", "/lang/go"),
+		},
+		{
+			U64Entry("id", 3),
+			TextEntry("cjk_title", "高性能全文检索与分面统计"),
+			TextEntry("body", "Tantivy supports pagination, fast-field sorting, snippets, and facets in Rust."),
+			DateEntry("published_at", 1_700_000_200),
+			BytesEntry("raw_meta", []byte{0xaa, 0xbb}),
+			FacetEntry("lang", "/lang/rust"),
+		},
+		{
+			U64Entry("id", 4),
+			TextEntry("cjk_title", "日本語テストと한국어 검색"),
+			TextEntry("body", "Multilingual Tantivy search for Go developers."),
+			DateEntry("published_at", 1_700_000_400),
+			BytesEntry("raw_meta", []byte{0x04}),
+			FacetEntry("lang", "/lang/go"),
+		},
+	}
+
+	for _, doc := range docs {
+		if _, err := writer.AddDocument(doc); err != nil {
+			t.Fatalf("AddDocument: %v", err)
+		}
+	}
+	if _, err := writer.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := idx.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	// 1. CJK Chinese bigram search ("零拷贝" matches docs 1 & 2; "全文检索" matches docs 1 & 3).
+	zeroCopyHits, err := idx.Search("零拷贝", []string{"cjk_title"}, 10)
+	if err != nil {
+		t.Fatalf("Search CJK 零拷贝: %v", err)
+	}
+	if len(zeroCopyHits) != 2 {
+		t.Fatalf("CJK 零拷贝 hits = %d, want 2", len(zeroCopyHits))
+	}
+
+	fullTextHits, err := idx.Search("全文检索", []string{"cjk_title"}, 10)
+	if err != nil {
+		t.Fatalf("Search CJK 全文检索: %v", err)
+	}
+	if len(fullTextHits) != 2 {
+		t.Fatalf("CJK 全文检索 hits = %d, want 2", len(fullTextHits))
+	}
+
+	// Verify Date, Bytes, and Facet round-trip on doc 1.
+	var doc1Hit *SearchHit
+	for i := range fullTextHits {
+		if id, ok := fullTextHits[i].U64("id"); ok && id == 1 {
+			doc1Hit = &fullTextHits[i]
+			break
+		}
+	}
+	if doc1Hit == nil {
+		t.Fatalf("expected doc 1 in 全文检索 hits")
+	}
+	if ts, ok := doc1Hit.Date("published_at"); !ok || ts != 1_700_000_100 {
+		t.Fatalf("doc 1 Date = %d (ok=%v), want 1700000100", ts, ok)
+	}
+	if raw, ok := doc1Hit.Bytes("raw_meta"); !ok || !bytes.Equal(raw, []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("doc 1 Bytes = %x (ok=%v), want deadbeef", raw, ok)
+	}
+	if facet, ok := doc1Hit.Facet("lang"); !ok || facet != "/lang/rust" {
+		t.Fatalf("doc 1 Facet = %q (ok=%v), want /lang/rust", facet, ok)
+	}
+
+	// 2. SearchWithOptions: pagination (offset=1, limit=2), exact TotalHits=4, sort by Date desc, HTML snippet highlighting.
+	sortField := "published_at"
+	highlightField := "body"
+	opts := DefaultSearchOptions(2)
+	opts.Offset = 1
+	opts.SortBy = &sortField
+	opts.SortDesc = true
+	opts.HighlightField = &highlightField
+	opts.HighlightMaxChars = 120
+
+	res, err := idx.SearchWithOptions("tantivy", []string{"body"}, opts)
+	if err != nil {
+		t.Fatalf("SearchWithOptions: %v", err)
+	}
+	if res.TotalHits != 4 {
+		t.Fatalf("TotalHits = %d, want 4", res.TotalHits)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("len(Hits) = %d, want 2", len(res.Hits))
+	}
+	// Sorted by published_at desc: [doc4 (400), doc2 (300), doc3 (200), doc1 (100)] -> offset 1 yields doc2, doc3.
+	firstID, ok := res.Hits[0].U64("id")
+	if !ok || firstID != 2 {
+		t.Fatalf("page hit[0] id = %d (ok=%v), want 2", firstID, ok)
+	}
+	secondID, ok := res.Hits[1].U64("id")
+	if !ok || secondID != 3 {
+		t.Fatalf("page hit[1] id = %d (ok=%v), want 3", secondID, ok)
+	}
+	if res.Hits[0].Snippet == nil || !strings.Contains(*res.Hits[0].Snippet, "<b>Tantivy</b>") {
+		t.Fatalf("unexpected snippet on hit[0]: %v", res.Hits[0].Snippet)
+	}
+
+	// Ascending fast-field sort check on u64 id.
+	idField := "id"
+	ascOpts := DefaultSearchOptions(2)
+	ascOpts.SortBy = &idField
+	ascOpts.SortDesc = false
+	ascRes, err := idx.SearchWithOptions("tantivy", []string{"body"}, ascOpts)
+	if err != nil {
+		t.Fatalf("SearchWithOptions asc: %v", err)
+	}
+	if id0, _ := ascRes.Hits[0].U64("id"); id0 != 1 {
+		t.Fatalf("asc hit[0] id = %d, want 1", id0)
+	}
+	if id1, _ := ascRes.Hits[1].U64("id"); id1 != 2 {
+		t.Fatalf("asc hit[1] id = %d, want 2", id1)
+	}
+
+	// 3. FuzzySearch with typo "tamtivy" (edit distance 1 from "tantivy").
+	fuzzyHits, err := idx.FuzzySearch("body", "tamtivy", 1, true, 10)
+	if err != nil {
+		t.Fatalf("FuzzySearch: %v", err)
+	}
+	if len(fuzzyHits) != 4 {
+		t.Fatalf("FuzzySearch(tamtivy) hits = %d, want 4", len(fuzzyHits))
+	}
+
+	// 4. FacetCounts on "/lang/rust" and "/lang/go".
+	counts, err := idx.FacetCounts("tantivy", []string{"body"}, "lang", "/lang")
+	if err != nil {
+		t.Fatalf("FacetCounts: %v", err)
+	}
+	wantCounts := map[string]uint64{
+		"/lang/go":   2,
+		"/lang/rust": 2,
+	}
+	if len(counts) != len(wantCounts) {
+		t.Fatalf("FacetCounts len = %d (%+v), want %d", len(counts), counts, len(wantCounts))
+	}
+	for _, fc := range counts {
+		if want, ok := wantCounts[fc.Path]; !ok || fc.Count != want {
+			t.Fatalf("unexpected facet count %+v", fc)
+		}
+	}
+}
+
 func TestOnDiskPersistenceAndTypedErrors(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	dir := filepath.Join(t.TempDir(), "index")
-	schema := testSchema(t)
+	schema, err := SchemaBuild([]FieldSpec{
+		U64Field("id"),
+		StringField("slug"),
+		CjkTextField("title"),
+		TextField("body"),
+	})
+	if err != nil {
+		t.Fatalf("SchemaBuild: %v", err)
+	}
+	defer schema.Close()
 
 	idx, err := IndexOpenOrCreate(dir, schema)
 	if err != nil {
@@ -201,7 +403,7 @@ func TestOnDiskPersistenceAndTypedErrors(t *testing.T) {
 	if _, err := writer.AddDocument([]FieldEntry{
 		U64Entry("id", 7),
 		TextEntry("slug", "disk-doc"),
-		TextEntry("title", "Persistent Tantivy Index"),
+		TextEntry("title", "持久化零拷贝索引"),
 		TextEntry("body", "Indexed on disk with zero cgo bindings."),
 	}); err != nil {
 		writer.Close()
@@ -247,6 +449,13 @@ func TestOnDiskPersistenceAndTypedErrors(t *testing.T) {
 	}
 	if id, ok := hits[0].U64("id"); !ok || id != 7 {
 		t.Fatalf("reopened hit id = %d (ok=%v), want 7", id, ok)
+	}
+	cjkHits, err := reopened.Search("零拷贝", []string{"title"}, 5)
+	if err != nil {
+		t.Fatalf("reopened CJK Search: %v", err)
+	}
+	if len(cjkHits) != 1 {
+		t.Fatalf("reopened CJK hits = %d, want 1", len(cjkHits))
 	}
 
 	// Invalid query returns TantivyErrorQuery.

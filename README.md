@@ -5,7 +5,7 @@
 
 Zero-`cgo` Go bindings for [`tantivy`](https://github.com/quickwit-oss/tantivy) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Provides an embedded BM25 full-text search engine with in-RAM and memory-mapped on-disk indexes, phrase and boolean queries, typed numeric fields, and term deletion with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Provides an embedded BM25 full-text search engine with in-RAM and memory-mapped on-disk indexes, built-in pure-Rust CJK bigram tokenization (Chinese/Japanese/Korean with zero external dictionary bloat), pagination with exact hit counts, fast-field sorting, HTML snippet highlighting, fuzzy search, hierarchical facet counts, typed numeric/date/bytes/facet fields, and term deletion with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
 #### Usage
 
@@ -16,8 +16,10 @@ go get github.com/zerocgo/tantivy
 ```go
 schema, err := tantivy.SchemaBuild([]tantivy.FieldSpec{
 	tantivy.U64Field("id"),
-	tantivy.TextField("title"),
+	tantivy.CjkTextField("title"),
 	tantivy.TextField("body"),
+	tantivy.DateField("published_at"),
+	tantivy.FacetField("lang"),
 })
 if err != nil {
 	log.Fatal(err)
@@ -38,8 +40,10 @@ defer writer.Close()
 
 _, err = writer.AddDocument([]tantivy.FieldEntry{
 	tantivy.U64Entry("id", 1),
-	tantivy.TextEntry("title", "Zero CGO Search"),
-	tantivy.TextEntry("body", "Embedded Rust full-text search from Go."),
+	tantivy.TextEntry("title", "零拷贝 Rust 全文检索引擎"),
+	tantivy.TextEntry("body", "Embedded Rust full-text search with Tantivy from Go."),
+	tantivy.DateEntry("published_at", 1_700_000_100),
+	tantivy.FacetEntry("lang", "/lang/rust"),
 })
 if err != nil {
 	log.Fatal(err)
@@ -51,15 +55,34 @@ if err := idx.Reload(); err != nil {
 	log.Fatal(err)
 }
 
-hits, err := idx.Search(`"zero cgo" AND rust`, []string{"title", "body"}, 10)
+// Pagination + fast-field sorting + HTML snippet highlighting
+sortBy := "published_at"
+highlight := "body"
+opts := tantivy.DefaultSearchOptions(10)
+opts.SortBy = &sortBy
+opts.SortDesc = true
+opts.HighlightField = &highlight
+
+res, err := idx.SearchWithOptions("tantivy", []string{"title", "body"}, opts)
 if err != nil {
 	log.Fatal(err)
 }
-for _, hit := range hits {
+fmt.Printf("total=%d\n", res.TotalHits)
+for _, hit := range res.Hits {
 	id, _ := hit.U64("id")
 	title, _ := hit.Text("title")
-	fmt.Printf("doc=%d score=%.2f title=%q\n", id, hit.Score, title)
+	snippet := ""
+	if hit.Snippet != nil {
+		snippet = *hit.Snippet
+	}
+	fmt.Printf("doc=%d title=%q snippet=%q\n", id, title, snippet)
 }
+
+// CJK full-text search, fuzzy matching, and facet aggregation
+cjkHits, _ := idx.Search("全文检索", []string{"title"}, 10)
+fuzzyHits, _ := idx.FuzzySearch("body", "tamtivy", 1, true, 10)
+facets, _ := idx.FacetCounts("tantivy", []string{"body"}, "lang", "/lang")
+_, _, _ = cjkHits, fuzzyHits, facets
 ```
 
 ### License
