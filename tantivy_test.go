@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 )
 
 func initTestLib(t testing.TB) {
