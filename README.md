@@ -85,6 +85,16 @@ facets, _ := idx.FacetCounts("tantivy", []string{"body"}, "lang", "/lang")
 _, _, _ = cjkHits, fuzzyHits, facets
 ```
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 1,000 in-RAM indexed documents, top-10 results, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
+
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| BM25 full-text `Search` (`rust search engine`) | `23.8 µs` | `3.7 KB` (`81 allocs`) |
+| Phrase + boolean `Search` (`"zero cgo" AND bm25`) | `41.2 µs` | `3.7 KB` (`81 allocs`) |
+| `FuzzySearch` (edit distance 1) | `28.9 µs` | `3.8 KB` (`81 allocs`) |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
